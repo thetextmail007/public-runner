@@ -1,0 +1,248 @@
+name: PVR & INOX India Scraper (Sharded)
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Show date in YYYY-MM-DD or YYYYMMDD (leave empty for tomorrow IST)"
+        required: false
+        default: ""
+      city:
+        description: "Optional city name filter"
+        required: false
+        default: ""
+      movie:
+        description: "Optional movie title filter"
+        required: false
+        default: ""
+      workers:
+        description: "Concurrent seatmap workers per shard"
+        required: false
+        default: "16"
+  schedule:
+    - cron: "30 */3 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      target_date: ${{ steps.set-date.outputs.target_date }}
+
+    steps:
+      - name: Checkout NationalChains repository
+        uses: actions/checkout@v4
+        with:
+          repository: Lalitesh04/NationalChains
+          token: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install curl_cffi
+
+      - name: Install dependencies
+        run: pip install curl_cffi
+
+      - name: Resolve target date
+        id: set-date
+        env:
+          INPUT_DATE: ${{ github.event.inputs.date }}
+        run: |
+          TARGET_DATE="${INPUT_DATE}"
+          if [ -z "$TARGET_DATE" ]; then
+            TARGET_DATE=$(TZ="Asia/Kolkata" date -d "tomorrow" +%Y-%m-%d)
+          fi
+          echo "target_date=$TARGET_DATE" >> "$GITHUB_OUTPUT"
+
+      - name: Discover all PVR & INOX shows
+        env:
+          TARGET_DATE: ${{ steps.set-date.outputs.target_date }}
+          INPUT_CITY: ${{ github.event.inputs.city }}
+          INPUT_MOVIE: ${{ github.event.inputs.movie }}
+        run: |
+          ARGS=(--mode discover --date "$TARGET_DATE" --tasks-file pvr_tasks.json)
+          if [ -n "$INPUT_CITY" ]; then ARGS+=(--city "$INPUT_CITY"); fi
+          if [ -n "$INPUT_MOVIE" ]; then ARGS+=(--movie "$INPUT_MOVIE"); fi
+          python pvr_india.py "${ARGS[@]}"
+
+      - name: Upload discovered tasks
+        uses: actions/upload-artifact@v4
+        with:
+          name: pvr-tasks
+          path: pvr_tasks.json
+          retention-days: 1
+
+  scrape:
+    needs: discover
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+
+    steps:
+      - name: Checkout NationalChains repository
+        uses: actions/checkout@v4
+        with:
+          repository: Lalitesh04/NationalChains
+          token: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install curl_cffi
+
+      - name: Install dependencies
+        run: pip install curl_cffi
+
+      - name: Setup Cloudflare WARP (SOCKS5 Proxy via wrap-cdn)
+        timeout-minutes: 5
+        continue-on-error: true
+        run: |
+          OLD_IP=$(curl -s --connect-timeout 5 https://api.ipify.org || echo 'Unknown')
+          if [ ! -d "/tmp/wrapcdn" ]; then
+            git clone --depth 1 https://github.com/thetextuser008/wrap-cdn.git /tmp/wrapcdn
+          fi
+          DISTRO=$(lsb_release -cs 2>/dev/null || echo "jammy")
+          if [ -s "/tmp/wrapcdn/cloudflare-warp_${DISTRO}_amd64.deb" ]; then
+            WARP_DEB="/tmp/wrapcdn/cloudflare-warp_${DISTRO}_amd64.deb"
+          else
+            WARP_DEB="/tmp/wrapcdn/cloudflare-warp.deb"
+          fi
+          sudo dpkg -i --force-depends /tmp/wrapcdn/libtss2*.deb "$WARP_DEB" 2>/dev/null || true
+          sudo dpkg --configure cloudflare-warp 2>/dev/null || true
+          sudo ldconfig 2>/dev/null || true
+          sudo mkdir -p /run/dbus /var/lib/cloudflare-warp /etc/cloudflare-warp
+          sudo dbus-uuidgen --ensure 2>/dev/null || true
+          sudo dbus-daemon --system --fork 2>/dev/null || sudo service dbus start 2>/dev/null || true
+          sleep 1
+          sudo systemctl start warp-svc 2>/dev/null || sudo service warp-svc start 2>/dev/null || true
+          if ! pgrep -x warp-svc >/dev/null 2>&1; then
+            sudo /bin/warp-svc > /tmp/warp-svc.log 2>&1 &
+          fi
+          for i in {1..15}; do
+            if pgrep -x warp-svc >/dev/null 2>&1 || warp-cli --accept-tos status 2>&1 | grep -qE "Status|Registration|Connected|Disconnected"; then
+              break
+            fi
+            sleep 1
+          done
+          warp-cli --accept-tos registration new 2>/dev/null || warp-cli registration new 2>/dev/null || warp-cli --accept-tos register 2>/dev/null || warp-cli register 2>/dev/null || true
+          sleep 1
+          warp-cli --accept-tos mode proxy 2>/dev/null || warp-cli mode proxy 2>/dev/null || warp-cli --accept-tos set-mode proxy 2>/dev/null || warp-cli set-mode proxy 2>/dev/null || true
+          warp-cli --accept-tos set-proxy-port 40000 2>/dev/null || true
+          warp-cli --accept-tos connect 2>/dev/null || warp-cli connect 2>/dev/null || true
+          for i in {1..15}; do
+            PROXY_IP=$(curl -s --socks5 127.0.0.1:40000 --connect-timeout 4 https://api.ipify.org || echo "")
+            if [ -n "$PROXY_IP" ] && [ "$PROXY_IP" != "$OLD_IP" ]; then
+              echo "WARP SOCKS5 active (IP: $PROXY_IP)"
+              break
+            fi
+            sleep 1
+          done
+
+      - name: Download discovered tasks
+        uses: actions/download-artifact@v4
+        with:
+          name: pvr-tasks
+
+      - name: Run PVR/INOX shard ${{ matrix.shard }}/10
+        env:
+          TARGET_DATE: ${{ needs.discover.outputs.target_date }}
+          INPUT_WORKERS: ${{ github.event.inputs.workers || '16' }}
+        run: |
+          if curl -s --socks5 127.0.0.1:40000 --connect-timeout 3 https://api.ipify.org >/dev/null 2>&1; then
+            export HTTP_PROXY="socks5://127.0.0.1:40000"
+            export HTTPS_PROXY="socks5://127.0.0.1:40000"
+            export ALL_PROXY="socks5://127.0.0.1:40000"
+          fi
+          python pvr_india.py \
+            --mode shard \
+            --date "$TARGET_DATE" \
+            --tasks-file pvr_tasks.json \
+            --shard-id "${{ matrix.shard }}" \
+            --num-shards 10 \
+            --workers "${INPUT_WORKERS:-16}" \
+            --shard-out "pvr_shard_${{ matrix.shard }}.json.gz"
+
+      - name: Upload shard output
+        uses: actions/upload-artifact@v4
+        with:
+          name: pvr-shard-${{ matrix.shard }}
+          path: pvr_shard_${{ matrix.shard }}.json.gz
+          retention-days: 1
+
+  merge:
+    needs: [discover, scrape]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout NationalChains repository
+        uses: actions/checkout@v4
+        with:
+          repository: Lalitesh04/NationalChains
+          token: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install curl_cffi
+
+      - name: Download all 10 shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pvr-shard-*
+          path: shards
+
+      - name: Merge shards & generate PVR/INOX outputs
+        env:
+          TARGET_DATE: ${{ needs.discover.outputs.target_date }}
+        run: |
+          python pvr_india.py --mode merge --date "$TARGET_DATE" --shard-dir shards --out-dir .
+
+      - name: Commit and push PVR & INOX data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase || true
+          git add pvr inox
+          if ! git diff --cached --quiet; then
+            git commit -m "Update PVR & INOX show-wise data"
+            git push
+          else
+            echo "No data changes to push."
+          fi
+
+      - name: Prepare static site bundle
+        run: |
+          rm -rf _site
+          mkdir -p _site
+          for d in cinepolis pvr inox; do
+            if [ -d "$d" ]; then cp -r "$d" _site/; fi
+          done
+          cat > _site/_headers <<'EOF'
+          /*
+            Access-Control-Allow-Origin: *
+            Cache-Control: public, max-age=120
+          EOF
+
+      - name: Deploy static files to Cloudflare Pages (.pages.dev)
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || '14536dc0337626c1c5d6b363ae5dd42d' }}
+          command: pages deploy _site --project-name=${{ secrets.CLOUDFLARE_PAGES_PROJECT || 'national-chains' }} --branch=main
