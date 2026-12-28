@@ -18,7 +18,7 @@ on:
       workers:
         description: "Concurrent seatmap workers per shard"
         required: false
-        default: "16"
+        default: "8"
   schedule:
     - cron: "30 */3 * * *"
 
