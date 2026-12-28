@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       date:
-        description: "Show date in YYYY-MM-DD or YYYYMMDD (leave empty for today IST)"
+        description: "Show date in YYYY-MM-DD or YYYYMMDD (leave empty for tomorrow IST)"
         required: false
         default: ""
       city:
@@ -119,7 +119,7 @@ jobs:
           fi
           TARGET_DATE="${INPUT_DATE}"
           if [ -z "$TARGET_DATE" ]; then
-            TARGET_DATE=$(TZ="Asia/Kolkata" date +%Y-%m-%d)
+            TARGET_DATE=$(TZ="Asia/Kolkata" date -d "tomorrow" +%Y-%m-%d)
           fi
           ARGS=(--date "$TARGET_DATE" --workers "${INPUT_WORKERS:-12}" --out-dir "cinepolis")
           if [ -n "$INPUT_CITY" ]; then
