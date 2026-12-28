@@ -1,0 +1,161 @@
+name: Cinépolis India Scraper
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Show date in YYYY-MM-DD or YYYYMMDD (leave empty for today IST)"
+        required: false
+        default: ""
+      city:
+        description: "Optional city name filter (e.g. Kolkata, Mumbai, Rampur)"
+        required: false
+        default: ""
+      movie:
+        description: "Optional movie title filter (e.g. KING)"
+        required: false
+        default: ""
+      workers:
+        description: "Concurrent seatmap workers"
+        required: false
+        default: "12"
+  schedule:
+    - cron: "0 */3 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  scrape-cinepolis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout NationalChains repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install curl_cffi
+
+      - name: Setup Cloudflare WARP (SOCKS5 Proxy via wrap-cdn)
+        timeout-minutes: 5
+        continue-on-error: true
+        run: |
+          OLD_IP=$(curl -s --connect-timeout 5 https://api.ipify.org || echo 'Unknown')
+          echo "IP BEFORE WARP: $OLD_IP"
+
+          if [ ! -d "/tmp/wrapcdn" ]; then
+            git clone --depth 1 https://github.com/thetextuser008/wrap-cdn.git /tmp/wrapcdn
+          fi
+
+          DISTRO=$(lsb_release -cs 2>/dev/null || echo "jammy")
+          if [ -s "/tmp/wrapcdn/cloudflare-warp_${DISTRO}_amd64.deb" ]; then
+            WARP_DEB="/tmp/wrapcdn/cloudflare-warp_${DISTRO}_amd64.deb"
+          else
+            WARP_DEB="/tmp/wrapcdn/cloudflare-warp.deb"
+          fi
+          echo "Using local package: $WARP_DEB"
+
+          sudo dpkg -i --force-depends /tmp/wrapcdn/libtss2*.deb "$WARP_DEB" 2>/dev/null || true
+          sudo dpkg --configure cloudflare-warp 2>/dev/null || true
+          sudo ldconfig 2>/dev/null || true
+
+          sudo mkdir -p /run/dbus /var/lib/cloudflare-warp /etc/cloudflare-warp
+          sudo dbus-uuidgen --ensure 2>/dev/null || true
+          sudo dbus-daemon --system --fork 2>/dev/null || sudo service dbus start 2>/dev/null || true
+          sleep 1
+
+          sudo systemctl start warp-svc 2>/dev/null || sudo service warp-svc start 2>/dev/null || true
+          if ! pgrep -x warp-svc >/dev/null 2>&1; then
+            sudo /bin/warp-svc > /tmp/warp-svc.log 2>&1 &
+          fi
+
+          for i in {1..15}; do
+            if pgrep -x warp-svc >/dev/null 2>&1 || warp-cli --accept-tos status 2>&1 | grep -qE "Status|Registration|Connected|Disconnected"; then
+              echo "warp-svc is ready ($i/15)."
+              break
+            fi
+            sleep 1
+          done
+
+          warp-cli --accept-tos registration new 2>/dev/null || warp-cli registration new 2>/dev/null || warp-cli --accept-tos register 2>/dev/null || warp-cli register 2>/dev/null || true
+          sleep 1
+          warp-cli --accept-tos mode proxy 2>/dev/null || warp-cli mode proxy 2>/dev/null || warp-cli --accept-tos set-mode proxy 2>/dev/null || warp-cli set-mode proxy 2>/dev/null || true
+          warp-cli --accept-tos set-proxy-port 40000 2>/dev/null || true
+          warp-cli --accept-tos connect 2>/dev/null || warp-cli connect 2>/dev/null || true
+
+          for i in {1..15}; do
+            PROXY_IP=$(curl -s --socks5 127.0.0.1:40000 --connect-timeout 4 https://api.ipify.org || echo "")
+            if [ -n "$PROXY_IP" ] && [ "$PROXY_IP" != "$OLD_IP" ]; then
+              echo "WARP SOCKS5 proxy active on 127.0.0.1:40000 (IP: $PROXY_IP) ($i/15)"
+              break
+            fi
+            sleep 1
+          done
+
+      - name: Run Cinépolis India scraper
+        env:
+          INPUT_DATE: ${{ github.event.inputs.date }}
+          INPUT_CITY: ${{ github.event.inputs.city }}
+          INPUT_MOVIE: ${{ github.event.inputs.movie }}
+          INPUT_WORKERS: ${{ github.event.inputs.workers || '12' }}
+        run: |
+          if curl -s --socks5 127.0.0.1:40000 --connect-timeout 3 https://api.ipify.org >/dev/null 2>&1; then
+            export HTTP_PROXY="socks5://127.0.0.1:40000"
+            export HTTPS_PROXY="socks5://127.0.0.1:40000"
+            export ALL_PROXY="socks5://127.0.0.1:40000"
+            echo "Running scraper through WARP SOCKS5 proxy (127.0.0.1:40000)"
+          else
+            echo "WARP proxy not active; running direct"
+          fi
+          TARGET_DATE="${INPUT_DATE}"
+          if [ -z "$TARGET_DATE" ]; then
+            TARGET_DATE=$(TZ="Asia/Kolkata" date +%Y-%m-%d)
+          fi
+          ARGS=(--date "$TARGET_DATE" --workers "${INPUT_WORKERS:-12}" --out-dir "cinepolis")
+          if [ -n "$INPUT_CITY" ]; then
+            ARGS+=(--city "$INPUT_CITY")
+          fi
+          if [ -n "$INPUT_MOVIE" ]; then
+            ARGS+=(--movie "$INPUT_MOVIE")
+          fi
+          python cinepolis_india.py "${ARGS[@]}"
+
+      - name: Commit and push show-wise data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add cinepolis
+          if ! git diff --cached --quiet; then
+            git commit -m "Update Cinépolis India show-wise data"
+            git push
+          else
+            echo "No data changes to push."
+          fi
+
+      - name: Prepare static site bundle
+        run: |
+          rm -rf _site
+          mkdir -p _site
+          cp -r cinepolis _site/
+          cat > _site/_headers <<'EOF'
+          /*
+            Access-Control-Allow-Origin: *
+            Cache-Control: public, max-age=120
+          EOF
+
+      - name: Deploy static files to Cloudflare Pages (.pages.dev)
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || '14536dc0337626c1c5d6b363ae5dd42d' }}
+          command: pages deploy _site --project-name=${{ secrets.CLOUDFLARE_PAGES_PROJECT || 'national-chains' }} --branch=main
